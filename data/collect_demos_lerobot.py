@@ -25,6 +25,7 @@ from PIL import Image
 
 from env.mujoco_env import FrankaPickPlaceEnv
 from env.controllers import KeyframeController, KinematicsHelper
+from scipy.spatial.transform import Rotation as R
 
 
 def world_to_image_coords(obj_pos_3d: np.ndarray, workspace_bounds: tuple = None) -> np.ndarray:
@@ -50,11 +51,7 @@ def world_to_image_coords(obj_pos_3d: np.ndarray, workspace_bounds: tuple = None
     x_norm = (x_world - x_min) / (x_max - x_min)
     y_norm = (y_world - y_min) / (y_max - y_min)
     
-    # Clamp to [0, 1] to handle objects slightly outside bounds
-    x_norm = float(np.clip(x_norm, 0.0, 1.0))
-    y_norm = float(np.clip(y_norm, 0.0, 1.0))
-    
-    return np.array([x_norm, y_norm], dtype=np.float32)
+    return np.array([np.clip(x_norm, 0.0, 1.0), np.clip(y_norm, 0.0, 1.0)], dtype=np.float32)
 
 
 @dataclass(slots=True)
@@ -101,168 +98,129 @@ def compute_adaptive_keyframes(
     env: FrankaPickPlaceEnv,
     object_pos: np.ndarray,
     kin_helper: KinematicsHelper,
+    noisy_object_pos: np.ndarray = None,
 ) -> dict[str, np.ndarray]:
-    """Compute keyframes adapted to actual object position using IK.
-    
+    """Compute keyframes adapted to actual object position using robust IK.
+
+    Uses rotation matrix-based IK (from Simple-MuJoCo) for better stability.
+
     Args:
         env: The environment instance
-        object_pos: 3D position of the target object
+        object_pos: 3D position of the target object (actual/ground truth)
         kin_helper: Kinematics helper for IK computation
-    
+        noisy_object_pos: Optional noisy position for diverse approach trajectories
+
     Returns:
         Dictionary mapping keyframe names to 7D joint configurations
     """
-    # Base keyframes (proven for object at 0.5, 0, 0.03)
-    base_keyframes = {
-        "home": np.array([0.0, 0.3, 0.0, -1.57079, 0.0, 2.0, -0.7853]),
-        "pre_grasp": np.array([0.1, 0.35, -0.1, -2.05, 0.0, 2.0, -0.5]),
-        "grasp": np.array([0.0, 0.675, 0.0, -1.9, 0.0, 2.0, -0.5]),
-    }
+    # Define target downward orientation as rotation matrix (more stable than quaternions)
+    # This is gripper pointing down with slight tilt
+    z_deg = 0.0  # No z-rotation
+    y_deg = 3.0  # Slight tilt
+    x_deg = 180.0  # Pointing down
     
-    # Reference object position that base keyframes were designed for
-    reference_pos = np.array([0.5, 0.0, 0.03])
-    
-    # Compute offset from reference position
-    offset = object_pos - reference_pos
-    
-    print(f"  Object at {object_pos}, offset from reference: {offset}")
-    
-    # Compute adaptive keyframes using IK
-    keyframes = {}
-    keyframes["home"] = base_keyframes["home"]  # Home doesn't change
-    
-    # Target positions for pick sequence (adjusted for actual object)
-    # Ball: radius = 0.03m (3cm), center at object_pos
-    # 
-    # Edge case handling: When ball is near bin (high Y), use lower grasp for better vertical alignment
+    rpy = np.array([np.deg2rad(z_deg), np.deg2rad(y_deg), np.deg2rad(x_deg)])
+    target_R = R.from_euler('zyx', rpy).as_matrix()
+
+    # Use noisy position for pre_grasp (approach diversity), actual position for grasp
+    approach_pos = noisy_object_pos if noisy_object_pos is not None else object_pos
+
+    # Adaptive heights based on cube position
+    # Cubes are 5cm x 5cm x 5cm (size=0.025), center is at object_pos height
     bin_y = 0.45
-    distance_to_bin = abs(object_pos[1] - bin_y)
-    ball_near_bin = distance_to_bin < 0.35  # Within 35cm of bin
-    
-    if ball_near_bin:
-        # Lower grasp height for better vertical alignment at high Y positions
-        pre_grasp_height = 0.12   # 12cm above
-        grasp_height = 0.010      # 1cm above (lower for more vertical approach)
-        print(f"  ⚠ Ball near bin (dist={distance_to_bin*1000:.0f}mm) - using lower grasp height")
+    cube_near_bin = abs(object_pos[1] - bin_y) < 0.35
+
+    if cube_near_bin:
+        pre_grasp_height = 0.15  # High approach to avoid bin collision
+        grasp_height = 0.000  # Grasp at cube center (0 offset from cube position)
+        print(f"  ⚠ Cube near bin - using high approach")
     else:
-        # Standard heights
-        pre_grasp_height = 0.12   # 12cm above
-        grasp_height = 0.015      # 1.5cm above
+        pre_grasp_height = 0.12  # Standard approach height
+        grasp_height = 0.000  # Grasp at cube center (flat surfaces, no offset needed)
     
-    target_positions = {
-        "pre_grasp": object_pos + np.array([0, 0, pre_grasp_height]),
-        "grasp": object_pos + np.array([0, 0, grasp_height]),
-    }
+    # Base configuration for fallback
+    base_home = np.array([0.0, 0.3, 0.0, -1.57079, 0.0, 2.0, -0.7853])
     
-    # Downward orientation for grasping
-    downward_quat = np.array([0.0, 1.0, 0.0, 0.0])  # Gripper pointing down
+    keyframes = {}
     
-    # Compute pre_grasp and grasp using IK
-    for keyframe_name, target_pos in target_positions.items():
-        # Use base keyframe as initial guess
-        initial_q = base_keyframes[keyframe_name]
-        
-        use_ik = False
-        
-        # For balls near bin, use stricter orientation tolerance and higher orientation weight
-        if ball_near_bin:
-            orientation_tolerance = math.radians(20.0)  # Stricter: 20° vs 30°
-            ori_weight_ccd = 1.5  # Higher orientation priority
-            ori_weight_standard = 0.5
+    # 1. Home position
+    keyframes["home"] = base_home
+    
+    # 2. Pre-grasp: Above the object
+    pre_grasp_pos = approach_pos + np.array([0, 0, pre_grasp_height])
+    try:
+        pre_grasp_q = kin_helper.inverse_kinematics_robust(
+            target_pos=pre_grasp_pos,
+            target_R=target_R,
+            initial_q=base_home,
+            max_iters=300,
+            tol=0.01,
+            step_limit=np.radians(5.0)
+        )
+        # Verify solution
+        check_pos, _ = kin_helper.forward_kinematics(pre_grasp_q)
+        if np.linalg.norm(check_pos - pre_grasp_pos) < 0.03:
+            keyframes["pre_grasp"] = pre_grasp_q
         else:
-            orientation_tolerance = math.radians(30.0)  # Standard: 30°
-            ori_weight_ccd = 0.5
-            ori_weight_standard = 0.1
-        
-        # Try multiple IK methods for better convergence
-        for method in ["ccd", "standard", "staged"]:
-            try:
-                if method == "ccd":
-                    # CCD IK - often more robust for difficult positions
-                    result_q = kin_helper.inverse_kinematics_ccd(
-                        target_pos=target_pos,
-                        target_quat=downward_quat,
-                        initial_q=initial_q,
-                        max_iters=200,
-                        tol_pos=1e-2,  # 10mm tolerance
-                        tol_ori=orientation_tolerance,
-                        position_weight=20.0,  # Heavy position priority
-                        orientation_weight=ori_weight_ccd,
-                    )
-                elif method == "standard":
-                    # Standard IK with adaptive orientation weighting
-                    result_q = kin_helper.inverse_kinematics(
-                        target_pos=target_pos,
-                        target_quat=downward_quat,
-                        initial_q=initial_q,
-                        max_iters=300,
-                        tol_pos=1e-2,  # 10mm tolerance
-                        tol_ori=orientation_tolerance,
-                        damping=5e-4,
-                        step_size=0.3,
-                        position_weight=50.0,  # Massively prioritize position
-                        orientation_weight=ori_weight_standard,
-                    )
-                elif method == "staged":
-                    # Staged IK that adapts weighting
-                    horizontal_dist = np.linalg.norm(offset[:2])
-                    result_q = kin_helper.inverse_kinematics_staged(
-                        target_pos=target_pos,
-                        target_quat=downward_quat,
-                        initial_q=initial_q,
-                        horizontal_distance=horizontal_dist,
-                        max_iters=200,
-                        damping=1e-3,
-                    )
-                
-                # Validate result
-                check_pos, check_quat = kin_helper.forward_kinematics(result_q)
-                pos_error = np.linalg.norm(check_pos - target_pos)
-                
-                if pos_error < 0.02:  # Within 20mm
-                    keyframes[keyframe_name] = result_q
-                    use_ik = True
-                    print(f"  ✓ IK ({method}) converged for '{keyframe_name}' (error: {pos_error*1000:.1f}mm)")
-                    break  # Success, stop trying other methods
-                    
-            except Exception:
-                continue  # Try next method
-        
-        if not use_ik:
-            # Fallback: Use improved offset calculation
-            fallback_q = base_keyframes[keyframe_name].copy()
-            
-            # More accurate joint adjustments based on Jacobian estimates
-            # Joint 1 (base rotation): controls Y position (lateral)
-            # Joint 2 (shoulder): controls X position (forward/back)
-            
-            # Adjust joint 1 for lateral offset (Y direction)
-            # At 0.5m reach, ~1 rad ≈ 0.5m lateral movement
-            if abs(offset[1]) > 0.005:  # >5mm offset
-                fallback_q[0] += offset[1] * 2.0
-            
-            # Adjust joint 2 for forward/backward offset (X direction)  
-            # At 0.5m reach, ~0.1 rad ≈ 0.04m forward movement
-            if abs(offset[0]) > 0.005:  # >5mm offset
-                fallback_q[1] += offset[0] * 2.5
-            
-            # Verify fallback is reasonable
-            check_pos_fallback, _ = kin_helper.forward_kinematics(fallback_q)
-            fallback_error = np.linalg.norm(check_pos_fallback - target_pos)
-            
-            keyframes[keyframe_name] = fallback_q
-            print(f"  ⚠ IK failed for '{keyframe_name}', using offset fallback (error: {fallback_error*1000:.1f}mm)")
+            print(f"  ⚠ Pre-grasp IK inaccurate, using fallback")
+            keyframes["pre_grasp"] = base_home
+    except Exception as e:
+        print(f"  ✗ Pre-grasp IK failed: {e}")
+        keyframes["pre_grasp"] = base_home
     
-    # Other keyframes derived from grasp position
+    # 3. Grasp: At the object (use actual position, not noisy) - MUST BE ACCURATE
+    grasp_pos = object_pos + np.array([0, 0, grasp_height])
+    try:
+        grasp_q = kin_helper.inverse_kinematics_robust(
+            target_pos=grasp_pos,
+            target_R=target_R,
+            initial_q=keyframes["pre_grasp"],  # Start from pre-grasp
+            max_iters=500,  # More iterations for accuracy
+            tol=0.005,  # Tighter tolerance (5mm instead of 8mm)
+            step_limit=np.radians(2.5)  # Smaller steps for precision
+        )
+        # Verify solution - must be very accurate
+        check_pos, _ = kin_helper.forward_kinematics(grasp_q)
+        error = np.linalg.norm(check_pos - grasp_pos)
+        if error < 0.010:  # Accept only if within 1cm (tighter than before)
+            keyframes["grasp"] = grasp_q
+            print(f"  ✓ Grasp IK converged (error: {error*1000:.1f}mm)")
+        else:
+            print(f"  ⚠ Grasp IK inaccurate ({error*1000:.1f}mm), using pre-grasp")
+            # Fallback: copy pre-grasp (will descend from above)
+            keyframes["grasp"] = keyframes["pre_grasp"].copy()
+    except Exception as e:
+        print(f"  ✗ Grasp IK failed: {e}")
+        keyframes["grasp"] = keyframes["pre_grasp"].copy()
+    
+    # 4. Grasp closed (same position, gripper will close)
     keyframes["grasp_closed"] = keyframes["grasp"]
-    keyframes["lift"] = keyframes["pre_grasp"]  # Lift to pre_grasp height
     
-    # Transport and place keyframes (direct to bin, no intermediate waypoint)
-    keyframes["transport"] = np.array([0.4, 0.35, 0.0, -1.8, 0.1, 2.1, -0.55])  # Direct to above bin
-    keyframes["place"] = np.array([0.5, 0.3, 0.05, -1.7, 0.15, 2.0, -0.6])  # Position for release
-    keyframes["place_open"] = np.array([0.5, 0.3, 0.05, -1.7, 0.15, 2.0, -0.6])  # Open gripper
-    keyframes["hold_open"] = np.array([0.5, 0.3, 0.05, -1.7, 0.15, 2.0, -0.6])  # Brief hold to ensure drop
+    # 5. Lift (back to pre-grasp height with object)
+    keyframes["lift"] = keyframes["pre_grasp"]
     
+    # 6. Transport and Place keyframes
+    # Load calibrated keyframes if available
+    calibration_file = Path("data/calibrated_keyframes.json")
+
+    if calibration_file.exists():
+        with calibration_file.open("r") as f:
+            calibration_data = json.load(f)
+
+        transport_q = np.array(calibration_data["keyframes"]["transport"]["joint_angles"])
+        place_q = np.array(calibration_data["keyframes"]["place"]["joint_angles"])
+
+        print(f"  ✓ Using CALIBRATED transport and place keyframes")
+    else:
+        print(f"  ⚠ No calibration file, using default transport/place")
+        # Defaults (work for standard bin position at 0.55, 0.45)
+        transport_q = np.array([0.4, 0.35, 0.0, -1.8, 0.1, 2.1, -0.55])
+        place_q = np.array([0.5, 0.3, 0.05, -1.7, 0.15, 2.0, -0.6])
+
+    keyframes["transport"] = transport_q
+    keyframes["place"] = place_q
+    keyframes["place_open"] = place_q
+
     return keyframes
 
 
@@ -272,99 +230,148 @@ def keyframe_policy(
     steps_at_keyframe: int,
     dwell_time: int = 20,
 ) -> tuple[np.ndarray, bool]:
-    """Keyframe-based policy for reliable pick-and-place.
-    
-    Args:
-        env: The Franka environment.
-        controller: KeyframeController managing waypoint sequence.
-        steps_at_keyframe: Number of steps at current keyframe.
-        dwell_time: Minimum timesteps to dwell at each keyframe before checking convergence.
-    
-    Returns:
-        Tuple of (action, sequence_complete):
-            - action: 8D action vector (7 joint positions + 1 gripper position)
-            - sequence_complete: True if all keyframes have been reached
-    """
-    # Get current keyframe target
+    """Keyframe-based policy using smooth P-Control with robust convergence checking."""
+    # 1. Get targets
     keyframe_name, target_q = controller.get_current_target()
-    
-    # Get current joint state
+
+    # 2. Get current state
     current_q = env.data.qpos[env._joint_qpos_indices].copy()
     current_qvel = env.data.qvel[env._joint_dof_indices].copy()
+
+    # --- P-CONTROLLER with adaptive gains ---
+    error = target_q - current_q
     
-    # ULTRA-DENSE DEMOS: Almost pure threshold-based transitions
-    # Minimal dwell times - transitions happen immediately when criteria met
-    if keyframe_name == "grasp":
-        required_dwell = 2   # Just ensure contact stability
+    # Adaptive gain based on error magnitude (slower when close)
+    error_norm = np.linalg.norm(error)
+    if error_norm > 0.5:
+        kp = 0.5  # Faster when far (increased from 0.35)
+    elif error_norm > 0.2:
+        kp = 0.35  # Medium speed (increased from 0.25)
+    else:
+        kp = 0.25  # Slow and precise when close (increased from 0.15)
+    
+    target_position = current_q + kp * error
+
+    # --- CONVERGENCE CHECK (more reliable) ---
+    max_joint_error = np.max(np.abs(error))
+    avg_joint_error = np.mean(np.abs(error))
+    vel_mag = np.max(np.abs(current_qvel))
+
+    # Keyframe-specific convergence criteria (relaxed for reliability)
+    if keyframe_name == "home":
+        required_dwell = 5
+        is_converged = max_joint_error < 0.20 or steps_at_keyframe >= 30
+    elif keyframe_name == "pre_grasp":
+        required_dwell = 10  # Settle before descending
+        is_converged = max_joint_error < 0.20 or steps_at_keyframe >= 40  # Relaxed + timeout
+    elif keyframe_name == "grasp":
+        required_dwell = 15  # Give time to settle at grasp position
+        is_converged = max_joint_error < 0.12 or steps_at_keyframe >= 40  # Tighter threshold
     elif keyframe_name == "grasp_closed":
-        required_dwell = 3   # Brief hold to secure grip (physics stability)
-    elif keyframe_name == "hold_open":
-        required_dwell = 8   # Hold after opening to ensure ball drops and settles
+        required_dwell = 30  # Wait longer for secure grip (increased from 20)
+        is_converged = True  # Time-based only
+    elif keyframe_name == "lift":
+        required_dwell = 10
+        is_converged = max_joint_error < 0.20 or steps_at_keyframe >= 30
+    elif keyframe_name == "transport":
+        required_dwell = 10
+        is_converged = max_joint_error < 0.20 or steps_at_keyframe >= 30
+    elif keyframe_name == "place":
+        required_dwell = 10  # Reduced from 15
+        is_converged = max_joint_error < 0.20 or steps_at_keyframe >= 30  # Timeout fallback
+    elif keyframe_name == "place_open":
+        required_dwell = 25  # Hold after opening to let ball drop
+        is_converged = True  # Time-based only
     else:
-        required_dwell = 1   # Single step minimum (immediate transition)
-    
-    # Check if we've converged and dwelled long enough
-    if steps_at_keyframe >= required_dwell and controller.check_convergence(current_q, current_qvel, target_q):
-        # Try to advance to next keyframe
+        required_dwell = 10
+        is_converged = max_joint_error < 0.20 or steps_at_keyframe >= 30
+
+    # Debug prints (less frequent)
+    if steps_at_keyframe % 15 == 0:
+        print(f"  [{keyframe_name:12s}] MaxErr:{max_joint_error:.3f} AvgErr:{avg_joint_error:.3f} Vel:{vel_mag:.3f} Step:{steps_at_keyframe}/{required_dwell}")
+
+    # Advance when converged AND minimum dwell time met
+    if steps_at_keyframe >= required_dwell and is_converged:
+        if max_joint_error < 0.20:
+            print(f"  ✓ Completed {keyframe_name}! (converged, error={max_joint_error:.3f})")
+        else:
+            print(f"  ⏱ Advancing {keyframe_name} (timeout at step {steps_at_keyframe})")
         controller.advance_to_next_keyframe()
-    
-    # Build action: position control for arm + gripper command
+
+    # 3. Construct Action
     action = np.zeros(8)
-    action[:7] = target_q
-    
-    # Gripper control based on keyframe name
-    # Keep gripper FIRMLY closed during all carrying phases
-    if "closed" in keyframe_name or keyframe_name in ["lift", "transport", "place"]:
-        action[7] = 0.0  # Fully closed gripper (0.0m = maximum grip)
+    action[:7] = target_position
+
+    # --- GRIPPER CONTROL (improved) ---
+    # Critical: keep gripper fully closed during transport
+    if keyframe_name in ["grasp_closed", "lift", "transport", "place"]:
+        action[7] = 0.0  # Fully closed (0.0 = closed, 0.04 = open)
+    elif keyframe_name in ["place_open"]:
+        action[7] = 0.04  # Fully open to release
     else:
-        action[7] = 0.04  # Open gripper (0.04m = fully open) for approach, grasp, pre_grasp, place_open, hold_open
-    
-    sequence_complete = controller.is_sequence_complete()
-    
-    return action, sequence_complete
+        action[7] = 0.04  # Default: open for approach
+
+    return action, controller.is_sequence_complete()
 
 
-def collect_episode(env: FrankaPickPlaceEnv, hindered: bool, max_steps: int) -> EpisodeBuffer:
+def collect_episode(env: FrankaPickPlaceEnv, hindered: bool, max_steps: int, add_noise: bool = True) -> tuple[EpisodeBuffer, bool]:
     obs, info = env.reset(hindered=hindered)
     buffer = EpisodeBuffer(
         rgb_frames=[],
         proprio=[],
         actions=[],
         timestamps=[],
-        object_positions=[],  # NEW: Initialize empty list for object positions
+        object_positions=[],
         instruction=info["instruction"],
         meta=info,
     )
 
-    # Get target object position
+    # Get target object position (actual/ground truth)
     target_color = env.target_color
     target_site_id = env._object_site_ids[target_color]
     object_pos = env.data.site_xpos[target_site_id].copy()
-    
-    print(f"Starting episode | Target: {target_color} at {object_pos} | Hindered: {hindered}")
-    
+
+    # NOISE STRATEGY for trajectory diversity:
+    # - Add noise to APPROACH path (pre_grasp) for varied trajectories
+    # - Use ACTUAL position for GRASP to ensure accurate picking
+    # - This gives us diverse data while maintaining success rate
+    noisy_object_pos = None
+    if add_noise:
+        # Add XY noise for diverse approaches (not Z - keep height accurate)
+        xy_noise_std = 0.02  # 2cm standard deviation in XY
+        xy_noise = np.random.normal(0, xy_noise_std, 2)
+        noisy_object_pos = object_pos.copy()
+        noisy_object_pos[:2] += xy_noise
+        print(f"Starting episode | Target: {target_color} at {object_pos[:2]}")
+        print(f"  Approach noise: {xy_noise} → pre_grasp targets {noisy_object_pos[:2]}")
+        print(f"  Grasp: Will use ACTUAL position (no noise) for accurate picking")
+    else:
+        print(f"Starting episode | Target: {target_color} at {object_pos} | NO NOISE (deterministic)")
+
     # Create kinematics helper for adaptive IK
     kin_helper = KinematicsHelper(env.model, site_name="gripper")
-    
-    # Compute adaptive keyframes for this object position
-    keyframes = compute_adaptive_keyframes(env, object_pos, kin_helper)
+
+    # Compute adaptive keyframes: 
+    # - noisy_object_pos used for pre_grasp (diverse approach)
+    # - object_pos (actual) used for grasp (accurate picking)
+    keyframes = compute_adaptive_keyframes(env, object_pos, kin_helper, noisy_object_pos)
     
     # Initialize keyframe controller
     controller = KeyframeController(
         keyframes=keyframes,
-        convergence_threshold=0.08,  # 0.08 radians (~4.5 degrees)
-        velocity_threshold=0.15,      # 0.15 rad/s
+        convergence_threshold=0.20,
+        velocity_threshold=1.0,
     )
     
-    # Set pick-and-place sequence (direct transport, no intermediate waypoint)
+    # Skip 'home' to avoid getting stuck at start
     pick_place_sequence = [
-        "home", "pre_grasp", "grasp", "grasp_closed", "lift",
-        "transport", "place", "place_open", "hold_open"  # End with hold_open to ensure ball drops
+        "pre_grasp", "grasp", "grasp_closed", "lift",
+        "transport", "place", "place_open"
     ]
     controller.set_sequence(pick_place_sequence)
 
     timestamp = 0.0
-    steps_at_keyframe = 0  # Track steps at current keyframe
+    steps_at_keyframe = 0
     prev_keyframe_idx = 0
     
     for step_idx in range(max_steps):
@@ -394,40 +401,34 @@ def collect_episode(env: FrankaPickPlaceEnv, hindered: bool, max_steps: int) -> 
         if env.viewer is not None:
             env.viewer.sync()
         
-        # Log progress
-        if step_idx % 50 == 0:
-            current_keyframe, _ = controller.get_current_target()
-            progress = controller.get_progress()
-            print(f"  Step {step_idx:3d} | Keyframe [{progress[0]}/{progress[1]}] {current_keyframe}")
-        
-        # Check termination conditions
         if result.terminated or result.truncated:
             print(f"  Episode terminated at step {step_idx}")
             break
         
-        # End only when sequence complete AND ball is successfully in box
+        # End when sequence complete (all keyframes reached)
         if sequence_complete:
             # Check if ball is actually in the box (success condition)
             obj_pos = env.data.site_xpos[target_site_id]
             horizontal_dist = np.linalg.norm(obj_pos[:2] - env.bin_position[:2])
             obj_in_bin = horizontal_dist < env.bin_radius and obj_pos[2] < 0.08
-            
-            if obj_in_bin:
-                print(f"  ✓ Ball in box! Episode complete at step {step_idx}")
-                break
-            elif step_idx >= 150:
-                # Safety: end after 150 steps even if not successful (prevents infinite loop)
-                print(f"  ⚠ Max steps reached, ending episode (ball not in box)")
-                break
 
-    buffer.meta.update(
-        {
-            "episode_length": len(buffer.actions),
-            "control_dt": env.step_dt,
-            "sequence_complete": sequence_complete,
-        }
-    )
-    return buffer
+            if obj_in_bin:
+                print(f"  ✓ Cube in box! Episode SUCCESSFUL at step {step_idx}")
+            else:
+                print(f"  ✗ Cube NOT in box (dist={horizontal_dist:.3f}m, z={obj_pos[2]:.3f}m) - FAILED")
+            break
+    
+    # Final success check
+    obj_pos = env.data.site_xpos[target_site_id]
+    horizontal_dist = np.linalg.norm(obj_pos[:2] - env.bin_position[:2])
+    success = horizontal_dist < env.bin_radius and obj_pos[2] < 0.08
+
+    buffer.meta.update({
+        "episode_length": len(buffer.actions), 
+        "sequence_complete": bool(sequence_complete),  # Convert to native Python bool
+        "success": bool(success)  # Convert to native Python bool
+    })
+    return buffer, bool(success)
 
 
 def write_metadata(dataset_root: Path, metadata: List[Dict[str, object]], train_fraction: float = 0.8) -> None:
@@ -466,6 +467,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=600, help="Maximum steps per episode for full pick-and-place.")
     parser.add_argument("--seed", type=int, default=0, help="Random seed for reproducibility.")
     parser.add_argument("--gui", action="store_true", help="Enable the interactive MuJoCo viewer.")
+    parser.add_argument("--no-noise", action="store_true", help="Disable position noise for deterministic trajectories.")
     parser.add_argument(
         "--asset-root",
         type=Path,
@@ -504,28 +506,63 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
     hindered_fraction = float(np.clip(args.hindered_fraction, 0.0, 1.0))
 
-    # Skip random numbers for episodes we've already collected to maintain reproducibility
-    for _ in range(start_episode):
-        rng.random()
+    for _ in range(start_episode): rng.random()
 
-    # Continue from where we left off
-    for episode_idx in range(start_episode, args.episodes):
+    # Track success statistics
+    successful_episodes = start_episode
+    total_attempts = 0
+    failed_attempts = 0
+    
+    print(f"\n{'='*60}")
+    print(f"Collecting {args.episodes} SUCCESSFUL episodes")
+    print(f"(Failed attempts will not be saved)")
+    print(f"{'='*60}\n")
+
+    # Continue collecting until we have enough successful episodes
+    while successful_episodes < args.episodes:
+        total_attempts += 1
+        attempt_num = total_attempts - start_episode
+        
         hindered = rng.random() < hindered_fraction
-        buffer = collect_episode(env, hindered=hindered, max_steps=args.max_steps)
-        buffer.save(dataset_root, episode_idx)
-        metadata.append({
-            "episode": f"episode_{episode_idx:04d}",
-            "length": len(buffer.actions),
-            "hindered": hindered,
-            "instruction": buffer.instruction,
-            "target_color": buffer.meta.get("target_color"),
-        })
-        print(f"Recorded episode {episode_idx:04d} | hindered={hindered} | steps={len(buffer.actions)}")
+        add_noise = not args.no_noise  # Add noise by default, unless --no-noise is specified
+        
+        buffer, success = collect_episode(env, hindered=hindered, max_steps=args.max_steps, add_noise=add_noise)
+        
+        if success:
+            # Save successful episode
+            buffer.save(dataset_root, successful_episodes)
+            metadata.append({
+                "episode": f"episode_{successful_episodes:04d}",
+                "length": len(buffer.actions),
+                "hindered": hindered,
+                "instruction": buffer.instruction,
+                "target_color": buffer.meta.get("target_color"),
+                "success": True,
+            })
+            print(f"✓ Saved episode {successful_episodes:04d} | steps={len(buffer.actions)} | hindered={hindered}")
+            successful_episodes += 1
+        else:
+            # Don't save failed episode
+            failed_attempts += 1
+            print(f"✗ Failed attempt {attempt_num} - NOT saved (cube not in box)")
+        
+        # Print progress
+        success_rate = (successful_episodes - start_episode) / attempt_num * 100 if attempt_num > 0 else 0
+        print(f"Progress: {successful_episodes}/{args.episodes} successful ({failed_attempts} failed, {success_rate:.1f}% success rate)\n")
 
     write_metadata(dataset_root, metadata, train_fraction=args.train_fraction)
     env.close()
-    print(f"Saved dataset with {len(metadata)} episodes to {dataset_root}")
+    
+    print(f"\n{'='*60}")
+    print(f"Dataset Collection Complete!")
+    print(f"{'='*60}")
+    print(f"Successful episodes: {len(metadata)}")
+    print(f"Total attempts: {total_attempts}")
+    print(f"Failed attempts: {failed_attempts}")
+    print(f"Success rate: {(len(metadata) - start_episode) / (total_attempts - start_episode) * 100:.1f}%")
+    print(f"Saved to: {dataset_root}")
     print(f"Train/val split: {int(args.train_fraction * len(metadata))}/{len(metadata) - int(args.train_fraction * len(metadata))} episodes")
+    print(f"{'='*60}\n")
 
 
 if __name__ == "__main__":
